@@ -6,7 +6,8 @@
  * M1 lateral: an equal-price day set still quotes pay/refund 0 at oldTotal 65880, so the chef can keep the
  * LC-funded 31969 and still move the full-value booking (no clawback).
  * M2: those full day entitlements (60159) exceed the charge residual after the keep-refund (33911), so
- * source_transaction day transfers cannot fund every day the ledger still claims.
+ * source_transaction day transfers cannot fund every day the ledger still claims — but one day (~20053)
+ * still fits the residual, so the first installment can succeed before later days fail closed.
  * S1: after a prior change keeps fee share 971 of 1941, residual fee 970; a full residual re-quote of the same
  * gross recomputes kept 971 and would trip `kept > moved.fee` in priceDatedChange.
  */
