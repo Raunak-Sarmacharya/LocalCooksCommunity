@@ -10,6 +10,8 @@
  * still fits the residual, so the first installment can succeed before later days fail closed.
  * S1: after a prior change keeps fee share 971 of 1941, residual fee 970; a full residual re-quote of the same
  * gross recomputes kept 971 and would trip `kept > moved.fee` in priceDatedChange.
+ * S5: after keep-refund, a larger price-down (Tue 4h only) still quotes refund 53282 from the full ledger,
+ * which exceeds the Stripe residual 33911 (dated ignores refundAmount / changeGrossRefundedCents).
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -187,5 +189,16 @@ describe('CP7 money review proofs', () => {
     const keptAgain = Math.round(fee * gross / captured);
     expect(keptAgain).toBe(971);
     expect(keptAgain > movedFeeAfterFirst).toBe(true); // trips dated-booking-changes.ts kept > moved.fee
+  });
+
+  it('S5: after keep-refund, a larger price-down quotes refund above Stripe residual', async () => {
+    // Tue 4h only: 9000 + 1350 tax + 630 fee = 10980; difference 54900 from unreduced 65880 ledger.
+    const quote = await engine.previewKitchenChange(1, chef, { destination: days(hourly(TUE, 9, 13)) }, NOW);
+    expect(quote.money).toMatchObject({ oldTotalCents: 65880, newTotalCents: 10980 });
+    const difference = 65880 - 10980;
+    const kept = Math.round(1941 * difference / 65880);
+    expect(kept).toBe(1618);
+    expect(quote.money.refundCents).toBe(difference - kept); // 53282
+    expect(quote.money.refundCents).toBeGreaterThan(65880 - 31969); // > 33911 residual left after keep-refund
   });
 });
