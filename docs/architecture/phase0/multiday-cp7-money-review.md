@@ -6,9 +6,9 @@
 - spec row 9 (Change), row 7 (refunds), row 12 (per-day payout), “Consistency with single-day bookings”;
 - CP5/CP6 money-review style (`multiday-cp5-money-review.md`, `multiday-cp6-money-review.md`).
 
-**Method:** adversarial re-read of the merge diff and live files; ran
+**Method:** adversarial re-read of the merge diff (`e46900cc^1..e46900cc`) and live files at HEAD; ran
 `npx vitest run --config vitest.config.server.ts server/services/dated-booking-cp7.test.ts server/services/dated-booking-cp7-money-review.test.ts`
-(**12/12**). No full tsc, Stripe, DB, deploy, or network. Proof tests only; product code untouched.
+(**12/12**; S4 CP6 quote assertion folded into the keep-refund proof). No full tsc, Stripe, DB, deploy, or network. Proof tests only; product code untouched.
 
 ## Verdict
 
@@ -57,7 +57,8 @@ Builder note; `assertDatedStillValid` at `dated-booking-changes.ts:273-274` refu
 
 `dated-booking-cancellation.ts:196-197` (engine `captured`/`fee` = Σ current-day paid/fee only); `finish` at `:186` caps by `facts.captured - facts.refunded`; keep-refund leaves allocations undebited (`kitchen-booking-changes.ts:1025-1031`).
 
-- **Scenario:** after M1’s keep-refund, Stripe remaining = **65880 − 31969 = 33911**. Chef drops Thursday before the deadline. CP6 quotes **21313** (= **21960 − 647**) and kitchen-debits that day’s share. Chef already holds **31969** (LC-funded) for a schedule cut that never applied, then gets **21313** more from the kitchen while Mon/Wed/Fri remain booked. Full three-day drop wants ~**63939** and refuses (`cannot fund`); partial drops that fit the remaining balance succeed. Fail closed on over-refund at Stripe; still stacks chef cash and kitchen debit on top of an LC-funded change refund.
+- **Scenario:** after M1’s keep-refund, Stripe remaining = **65880 − 31969 = 33911**. Chef drops one full day (e.g. Wednesday) before the deadline. CP6 quotes **21313** (= **21960 − 647**) and kitchen-debits that day’s share. Chef already holds **31969** (LC-funded) for a schedule cut that never applied, then gets **21313** more from the kitchen while Mon/Wed/Fri remain booked. Full three-day drop wants ~**63939** and refuses (`cannot fund`); partial drops that fit the remaining balance succeed. Fail closed on over-refund at Stripe; still stacks chef cash and kitchen debit on top of an LC-funded change refund.
+- Proof: same keep-refund seed; `readDatedCancellationQuote(…, { visitIds: [2] })` returns `chefRefundCents: 21313` with entitlements still full.
 - **Fix:** same as M1 fail-closed (block money actions until the outside change refund is reconciled onto the day ledger), or credit unused LC-funded outside change refunds into CP6 `unusedGoodwill`-style accounting so day drops count them first.
 
 ### N1 (Note): day drops after a positive change are support-only — fails safe
@@ -78,13 +79,21 @@ Builder note; `assertDatedStillValid` at `dated-booking-changes.ts:273-274` refu
 
 `kitchen-booking-changes.ts:1382-1383` (`withdrawOpenKitchenChangesInTx`). Fail closed until finish / keep-refund / compensate. Correct for money; recovery is then the only door — and keep-refund opens M1/S4.
 
+### N5 (Note): `afterApplied` runs even when capture-then-apply lands in `recovery_required` — fails safe on dated
+
+`kitchen-booking-changes.ts:1198-1221`: on a succeeded capture, `rerun` is set after `applyAfterMoney` whether apply committed or rolled to recovery, so `afterApplied` → `releaseKitchenChangePayoutForSource` always runs. For `per_day`, that path partitions and `syncDayPayoutSource` returns early while `change.state !== 'applied'` and `dayComponents` are missing (`kitchen-day-payout-sources.ts:37-39`); the installment release also refuses until applied (`kitchen-day-payouts.ts:139-141`). No day is paid for an unapplied change charge. (Legacy non-`per_day` change payouts also defer on `state !== 'applied'`.)
+
+### N6 (Note): open change vs day-payout race fails closed at approve
+
+`lockedContext` takes money-source locks then the booking row (`kitchen-booking-changes.ts:115-123`), same family as CP5 day prepare. If a day installment gains `transferId` or `evidence.state === 'pending'` between request and approve, `ledger` at `dated-booking-changes.ts:104` throws `datedChangeSupport` and the schedule is not moved. Fail closed; the open change must be declined/expired (card hold released then). Related to S2’s “two money intents in flight” hygiene.
+
 ## Verified OK
 
 1. **Conservation (happy path):** after equal / negative / positive apply, live (`!supersededBy`) paid cents and fee shares match each source; change charge **7000/1050/490/278**; both sources sum to new total **74420** (`dated-booking-cp7.test.ts`). `allocateDatedCapture` throws if it would not conserve. Settled add-on rows stay put and are never refunded again.
 2. **Double money (core engine):** capture / refund use durable operation keys + Stripe idempotency; `applyAfterMoney` savepoint; finish does not re-capture/re-refund (tested); compensate uses `installmentReversals: []` on dated change charges; webhook/worker re-entry no-ops when `op.state === 'done'` or state is `applied` / operation key mismatches. `recovery_required` keeps `operation.state: 'pending'` so the worker can retry apply without a second Stripe refund (discovers existing refund). Sent / `evidence.state === 'pending'` installments → support-only at quote and approve (`ledger` `:104`). Money guard freezes non-matching ops while change capture/refund/compensate is `pending` (includes `recovery_required`). Approve vs expiry: past `decisionBy` expires first; hold gone → refuse approve.
 3. **Refund amount (single applied negative change):** **31969** = **32940 − round(1941 × 32940 / 65880)**; kitchen **30079**, platform **1890**; matches single-day `rescheduleMoney` / per-source plan arithmetic. `installmentReversals: []`; no funding check on per-day sources. Newest source first when multiple.
-4. **Positive change:** holds/captures only **8540** once; `recordCharge` amount must equal `payCents`; orphaned change charge during capture-then-apply recovery waits for `state === 'applied'` before CP5 allocates (`kitchen-day-payout-sources.ts:37-39`); payout of that source also requires `change.state === 'applied'` (`kitchen-day-payouts.ts:139-141`).
-5. **Payout:** old installments `noEntitlement` + `supersededBy`; `context()` throws on `scheduleState === 'superseded'`; new revision rows get fresh keys via `ensureDayPayoutRows`. Moved-away days cannot be paid. Change-charge installments use new visit ids only after apply writes `dayComponents`.
+4. **Positive change:** holds/captures only **8540** once; `recordCharge` amount must equal `payCents`; orphaned change charge during capture-then-apply recovery waits for `state === 'applied'` before CP5 allocates (`kitchen-day-payout-sources.ts:37-39`); payout of that source also requires `change.state === 'applied'` (`kitchen-day-payouts.ts:139-141`). N5: `afterApplied` on recovery is covered by those waits.
+5. **Payout:** old installments `noEntitlement` + `supersededBy`; `context()` throws on `scheduleState === 'superseded'`; new revision rows get fresh keys via `ensureDayPayoutRows`. Moved-away days cannot be paid. Change-charge installments use new visit ids only after apply writes `dayComponents`. N6: transfer-after-request refuses approve.
 6. **Refund deadline:** eligibility uses `cancellation_policy_snapshot.sessions` min start (dropped first day keeps its place until a change replaces sessions); apply replaces **only** `sessions` (0098); new deadline follows new first day (tested **2099-11-02T09:00** after move to Tue). CP6 after negative change quotes Thursday drop **21313** against the moved deadline.
 7. **Authorization:** request/preview chef-only and `chefId` match; approve/decline manager-only and `change.managerId === row.managerId`; withdraw chef-only; recovery admin-only. `quoteHash` = sha256(`datedChangeFingerprint(…)`); mismatch → `priceChanged`. Destination re-validated at approve; old terms re-read from ledger. Fingerprint binds destination days, old/new terms, priced day list, pay/refund/feeKept/kitchenDebit/platformReturn.
 8. **Builder limits:** day-drop-after-positive and self check-in both refuse / re-staff rather than mis-allocate money (N1, N2). Decline / expiry / withdraw leave original intact and release the hold group (tested).

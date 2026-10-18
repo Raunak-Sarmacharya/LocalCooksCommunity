@@ -2,7 +2,7 @@
  * Proof tests for CP7 money-review findings. Does not change product code.
  * M1/S4: after a Local Cooks-funded change refund (keep-refund shape), priceDatedChange still quotes a full
  * price-down refund against the untouched day ledger — the chef can be refunded twice for one schedule cut —
- * and day entitlements stay full (CP6 can still kitchen-debit on top).
+ * and day entitlements stay full; CP6 still quotes a full Thursday drop (21313) against the unreduced ledger.
  * S1: after a prior change keeps fee share 971 of 1941, residual fee 970; a full residual re-quote of the same
  * gross recomputes kept 971 and would trip `kept > moved.fee` in priceDatedChange.
  */
@@ -52,6 +52,7 @@ vi.mock('./stripe-service', () => ({
 }));
 
 import * as engine from './kitchen-booking-changes';
+import { readDatedCancellationQuote } from './dated-booking-cancellation';
 import { dayEntitlement, refundsAllocated } from './kitchen-day-payouts';
 
 beforeAll(async () => {
@@ -109,7 +110,8 @@ async function seedKeepRefundShape() {
   // Post keep-refund shape: Stripe refund exists, allocated via outsideRefunds (LC-funded), day ledger untouched, changeGrossRefundedCents recorded.
   const refundId = 're_keep';
   h.refunds.push({ id: refundId, amount: 31969, currency: 'cad', payment_intent: 'pi_days', status: 'succeeded',
-    metadata: { refund_operation_id: 'kitchen-change:chg1:refund', kitchen_change_id: 'chg1', customer_receives: '31969', manager_debited: '30079', platform_service_fee_returned: '1890' } });
+    metadata: { type: 'kitchen_booking_change', refund_operation_id: 'kitchen-change:chg1:refund', kitchen_change_id: 'chg1',
+      transaction_id: '1', customer_receives: '31969', manager_debited: '30079', platform_service_fee_returned: '1890', platform_processing_cost_cents: '0' } });
   await h.db.insert(s.paymentTransactions).values({ id: 1, bookingId: 1, bookingType: 'kitchen', chefId: 3, managerId: 2, amount: String(total),
     baseAmount: String(sum(rows.map(r => ({ v: r.sub + r.tax })), 'v')), taxAmount: String(sum(rows, 'tax')), serviceFee: String(sum(rows, 'svc')),
     stripeProcessingFee: String(fee), managerRevenue: String(sum(rows.map(r => ({ v: r.sub + r.tax })), 'v') - fee), netAmount: String(total),
@@ -148,6 +150,11 @@ describe('CP7 money review proofs', () => {
     // S4: kitchen day entitlements are untouched (30079 LC-funded refund never hit managerDebitedCents on a day).
     const rows = await h.db.select().from(s.kitchenBookingDayAllocations);
     expect(dayEntitlement(rows)).toBe(62100 - 1941);
+    // S4: CP6 still prices a full Thursday (visit 3 / FRI in seed = visitId 3) drop; use WED (visit 2) as a mid-booking day.
+    const drop: any = await readDatedCancellationQuote(1, chef, { visitIds: [2] }, NOW);
+    expect(drop).toMatchObject({ chefRefundCents: 21313, beforeDeadline: true });
+    // Stripe headroom after the LC-funded 31969 would still fund this 21313 (33911 left); kitchen would be debited again.
+    expect(65880 - 31969).toBeGreaterThanOrEqual(drop.chefRefundCents);
   });
 
   it('S1: draining a source residual re-rounds fee kept above the fee left on active rows', () => {
