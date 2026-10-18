@@ -3,6 +3,8 @@
  * M1/S4: after a Local Cooks-funded change refund (keep-refund shape), priceDatedChange still quotes a full
  * price-down refund against the untouched day ledger — the chef can be refunded twice for one schedule cut —
  * and day entitlements stay full; CP6 still quotes a full Thursday drop (21313) against the unreduced ledger.
+ * M1 lateral: an equal-price day set still quotes pay/refund 0 at oldTotal 65880, so the chef can keep the
+ * LC-funded 31969 and still move the full-value booking (no clawback).
  * M2: those full day entitlements (60159) exceed the charge residual after the keep-refund (33911), so
  * source_transaction day transfers cannot fund every day the ledger still claims.
  * S1: after a prior change keeps fee share 971 of 1941, residual fee 970; a full residual re-quote of the same
@@ -164,6 +166,14 @@ describe('CP7 money review proofs', () => {
     const drop: any = await readDatedCancellationQuote(1, chef, { visitIds: [2] }, NOW);
     expect(drop).toMatchObject({ chefRefundCents: 21313, beforeDeadline: true });
     expect(chargeResidual).toBeGreaterThanOrEqual(drop.chefRefundCents);
+  });
+
+  it('M1 lateral: after keep-refund, equal-price move quotes pay/refund 0 at full 65880 (chef keeps LC cash + full booking)', async () => {
+    // Same rates, different days (Tue/Thu/Sat): no money moves, ledger still prices the full original total.
+    const quote = await engine.previewKitchenChange(1, chef, { destination: days(full(TUE), full(THU), full('2099-11-07')) }, NOW);
+    expect(quote.money).toMatchObject({ oldTotalCents: 65880, newTotalCents: 65880, payCents: 0, refundCents: 0 });
+    // Chef already holds 31969 from the abandoned price-down; approving this move never claws it back.
+    expect(Number((await h.db.select().from(s.paymentTransactions))[0].refundAmount)).toBe(31969);
   });
 
   it('S1: draining a source residual re-rounds fee kept above the fee left on active rows', () => {

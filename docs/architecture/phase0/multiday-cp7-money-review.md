@@ -10,10 +10,15 @@
 `npx vitest run --config vitest.config.server.ts server/services/dated-booking-cp7.test.ts server/services/dated-booking-cp7-money-review.test.ts`.
 No full tsc, Stripe, DB, deploy, or network. Proof tests only; product code untouched.
 
+**Second pass (same day):** re-verified M1–M2/S1–S4 against `dated-booking-changes.ts` / `kitchen-booking-changes.ts` /
+`kitchen-day-payouts.ts` / `dated-booking-cancellation.ts`; confirmed `priceDatedChange` never reads `refundAmount`,
+`changeGrossRefundedCents`, or `outsideRefunds` (unlike single-day `priorGross` at `kitchen-booking-changes.ts:368-369`).
+Added the equal-price lateral-move scenario under M1 and its proof test.
+
 ## Verdict
 
 - Happy-path equal / negative / positive apply conserve each per-day source. Auth, quote hash, sessions-only deadline move, and superseded installment kill hold.
-- **2 Must fix** before treating dated `close_keep_refund` as safe: (1) the chef can be refunded again for the same schedule cut; (2) keep-refund unlocks full day entitlements the charge can no longer fund. **4 Should fix**, **5 Notes**. No Blocker on the applied happy path; recovery `close_keep_refund` is the money hole.
+- **2 Must fix** before treating dated `close_keep_refund` as safe: (1) the chef can be refunded again for the same schedule cut *or* keep the LC cash and still move a full-value booking; (2) keep-refund unlocks full day entitlements the charge can no longer fund. **4 Should fix**, **6 Notes**. No Blocker on the applied happy path; recovery `close_keep_refund` is the money hole.
 
 ## Ranked findings
 
@@ -24,8 +29,9 @@ No full tsc, Stripe, DB, deploy, or network. Proof tests only; product code unto
 - Refund-then-apply failure: Stripe refund commits first; the DB transaction writes `changeGrossRefundOperations` / receipt reconciliation, then `applyAfterMoney`. Apply runs under a **savepoint**; on failure only the apply rolls back. The refund metadata and the Stripe refund remain. `refundsAllocated` is false until support acts (kitchen debit on the receipt, not yet on a day part).
 - `close_keep_refund` marks that receipt Local Cooks-funded via `outsideRefunds` so CP5 can resume day payouts, and **leaves the original schedule and full active day ledger in place**. That is intentional for the stuck booking.
 - `priceDatedChange` rebuilds old totals only from **active** allocation cents. It never subtracts `outsideRefunds`, `changeGrossRefundedCents`, or `source.refundAmount`. Dated also has **no** `priorGross` cap (single-day `priceChange` uses `captured - max(priorGross, refundAmount)`). That single-day cap still allows **one** full replay of the same price-down after keep-refund (`gross = min(difference, captured - priorGross)` when `priorGross === difference`); dated has neither the weak cap nor a ledger shrink.
-- **Scenario (cents):** Mon/Wed/Fri captured **65880**, fee **1941**. Change to Tue 4h + Thu full day (new total **32940**). Refund **31969** (= **32940 − round(1941×32940/65880)**) succeeds; apply fails → `recovery_required`. Support `close_keep_refund`. Booking still revision 1 at **65880**; chef already holds **31969**. Chef requests the **same** cheaper schedule again. Quote again shows refund **31969**. Approve applies; Stripe refunds **31969** a second time (total refunded **63938**). Net left on the charge: **1942** for a **32940** booking. Local Cooks ate the first **31969** with no clawback; the second apply still kitchen-debits **30079**.
-- Proof: `server/services/dated-booking-cp7-money-review.test.ts` seeds the post-`close_keep_refund` payment/ledger shape and shows `previewKitchenChange` still quotes **31969**.
+- **Scenario A (cents, double refund):** Mon/Wed/Fri captured **65880**, fee **1941**. Change to Tue 4h + Thu full day (new total **32940**). Refund **31969** (= **32940 − round(1941×32940/65880)**) succeeds; apply fails → `recovery_required`. Support `close_keep_refund`. Booking still revision 1 at **65880**; chef already holds **31969**. Chef requests the **same** cheaper schedule again. Quote again shows refund **31969**. Approve applies; Stripe refunds **31969** a second time (total refunded **63938**). Net left on the charge: **1942** for a **32940** booking. Local Cooks ate the first **31969** with no clawback; the second apply still kitchen-debits **30079**.
+- **Scenario B (cents, keep cash + full booking):** same keep-refund seed. Chef instead requests an **equal-price** lateral move (e.g. Tue/Thu/Sat full days at the same rates: old = new = **65880**, pay **0**, refund **0**). Approve applies; schedule moves; **no clawback** of the LC-funded **31969**. Chef keeps the cash *and* three full days of kitchen time. (A later price-up is worse: chef pays only the delta on top of the kept refund.)
+- Proof: `dated-booking-cp7-money-review.test.ts` — same price-down still quotes **31969**; equal-price preview quotes pay/refund **0** at **65880** while `refundAmount` stays **31969**.
 - **Fix (smallest fail-closed):** in `ledger()`, if any `outsideRefunds` entry has `kitchenDebitCents === 0` (or any change-sourced outside refund), throw `datedChangeSupport` until support reconciles. Better: on keep-refund, write a settled `change-refund:<id>` allocation (and shrink “moved” the same way apply would) without moving visits, or reduce quote `oldTerms` by LC-funded outside refunds / `changeGrossRefundedCents` before computing the difference. Mirror single-day `priorGross` as defense in depth either way.
 
 ### M2 (Must fix): after `close_keep_refund`, day payouts resume for the full kitchen entitlement the charge can no longer fund
