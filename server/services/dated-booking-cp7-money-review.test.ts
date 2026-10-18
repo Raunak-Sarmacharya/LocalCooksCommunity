@@ -1,7 +1,8 @@
 /**
  * Proof tests for CP7 money-review findings. Does not change product code.
- * M1: after a Local Cooks-funded change refund (keep-refund shape), priceDatedChange still quotes a full
- * price-down refund against the untouched day ledger — the chef can be refunded twice for one schedule cut.
+ * M1/S4: after a Local Cooks-funded change refund (keep-refund shape), priceDatedChange still quotes a full
+ * price-down refund against the untouched day ledger — the chef can be refunded twice for one schedule cut —
+ * and day entitlements stay full (CP6 can still kitchen-debit on top).
  * S1: after a prior change keeps fee share 971 of 1941, residual fee 970; a full residual re-quote of the same
  * gross recomputes kept 971 and would trip `kept > moved.fee` in priceDatedChange.
  */
@@ -51,7 +52,7 @@ vi.mock('./stripe-service', () => ({
 }));
 
 import * as engine from './kitchen-booking-changes';
-import { refundsAllocated } from './kitchen-day-payouts';
+import { dayEntitlement, refundsAllocated } from './kitchen-day-payouts';
 
 beforeAll(async () => {
   const ddl = readFileSync('migrations/0099_multiday_and_kitchen_controls.sql', 'utf8');
@@ -134,7 +135,7 @@ const days = (...list: any[]) => ({ version: 'days-v1' as const, days: list });
 beforeEach(async () => { vi.setSystemTime(NOW); await seedKeepRefundShape(); });
 
 describe('CP7 money review proofs', () => {
-  it('M1: after keep-refund shape, the same price-down still quotes refundCents 31969 (double-refund if approved)', async () => {
+  it('M1/S4: after keep-refund shape, the same price-down still quotes refundCents 31969 and day entitlements stay full', async () => {
     const [source] = await h.db.select().from(s.paymentTransactions);
     expect(refundsAllocated(source)).toBe(true);
     expect(source.refundAmount).toBe('31969');
@@ -144,6 +145,9 @@ describe('CP7 money review proofs', () => {
     expect(quote.money).toMatchObject({ oldTotalCents: 65880, newTotalCents: 32940, refundCents: 31969, feeKeptCents: 971 });
     // Approving would send another 31969 on the same charge (65880 − 31969 − 31969 = 1942 left for a 32940 booking).
     expect(65880 - 31969 - quote.money.refundCents).toBe(1942);
+    // S4: kitchen day entitlements are untouched (30079 LC-funded refund never hit managerDebitedCents on a day).
+    const rows = await h.db.select().from(s.kitchenBookingDayAllocations);
+    expect(dayEntitlement(rows)).toBe(62100 - 1941);
   });
 
   it('S1: draining a source residual re-rounds fee kept above the fee left on active rows', () => {

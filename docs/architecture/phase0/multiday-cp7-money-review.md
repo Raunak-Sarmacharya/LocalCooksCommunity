@@ -6,14 +6,14 @@
 - spec row 9 (Change), row 7 (refunds), row 12 (per-day payout), “Consistency with single-day bookings”;
 - CP5/CP6 money-review style (`multiday-cp5-money-review.md`, `multiday-cp6-money-review.md`).
 
-**Method:** adversarial code reading of the merge diff and live files at that merge; ran
+**Method:** adversarial re-read of the merge diff and live files; ran
 `npx vitest run --config vitest.config.server.ts server/services/dated-booking-cp7.test.ts server/services/dated-booking-cp7-money-review.test.ts`
-(11/11). No full tsc, Stripe, DB, deploy, or network. Proof tests only; product code untouched.
+(**12/12**). No full tsc, Stripe, DB, deploy, or network. Proof tests only; product code untouched.
 
 ## Verdict
 
 - Happy-path equal / negative / positive apply conserve each per-day source (live paid cents = captured; live fee shares = actual fee; change charge separate and conserved). Auth, quote hash, sessions-only deadline move, and superseded installment kill hold.
-- **1 Must fix** before treating dated `close_keep_refund` as safe: the chef can be refunded twice for the same schedule cut. **3 Should fix**, **4 Notes**. No Blocker that creates or loses cents on the applied happy path.
+- **1 Must fix** before treating dated `close_keep_refund` as safe: the chef can be refunded twice for the same schedule cut (and CP6 can stack more). **4 Should fix**, **4 Notes**. No Blocker on the applied happy path; recovery `close_keep_refund` is the money hole.
 
 ## Ranked findings
 
@@ -23,7 +23,7 @@
 
 - Refund-then-apply failure: Stripe refund commits first; the DB transaction writes `changeGrossRefundOperations` / receipt reconciliation, then `applyAfterMoney`. Apply runs under a **savepoint**; on failure only the apply rolls back. The refund metadata and the Stripe refund remain. `refundsAllocated` is false until support acts (kitchen debit on the receipt, not yet on a day part).
 - `close_keep_refund` marks that receipt Local Cooks-funded via `outsideRefunds` so CP5 can resume day payouts, and **leaves the original schedule and full active day ledger in place**. That is intentional for the stuck booking.
-- `priceDatedChange` rebuilds old totals only from **active** allocation cents. It never subtracts `outsideRefunds`, `changeGrossRefundedCents`, or `source.refundAmount`. Single-day `priceChange` at least caps gross with `priorGross` / `refundAmount` (still insufficient alone when the schedule did not move, but dated has neither check).
+- `priceDatedChange` rebuilds old totals only from **active** allocation cents. It never subtracts `outsideRefunds`, `changeGrossRefundedCents`, or `source.refundAmount`. Dated also has **no** `priorGross` cap (single-day `priceChange` uses `captured - max(priorGross, refundAmount)`). That single-day cap still allows **one** full replay of the same price-down after keep-refund (`gross = min(difference, captured - priorGross)` when `priorGross === difference`); dated has neither the weak cap nor a ledger shrink.
 - **Scenario (cents):** Mon/Wed/Fri captured **65880**, fee **1941**. Change to Tue 4h + Thu full day (new total **32940**). Refund **31969** (= **32940 − round(1941×32940/65880)**) succeeds; apply fails → `recovery_required`. Support `close_keep_refund`. Booking still revision 1 at **65880**; chef already holds **31969**. Chef requests the **same** cheaper schedule again. Quote again shows refund **31969**. Approve applies; Stripe refunds **31969** a second time (total refunded **63938**). Net left on the charge: **1942** for a **32940** booking. Local Cooks ate the first **31969** with no clawback; the second apply still kitchen-debits **30079**.
 - Proof: `server/services/dated-booking-cp7-money-review.test.ts` seeds the post-`close_keep_refund` payment/ledger shape and shows `previewKitchenChange` still quotes **31969**.
 - **Fix (smallest fail-closed):** in `ledger()`, if any `outsideRefunds` entry has `kitchenDebitCents === 0` (or any change-sourced outside refund), throw `datedChangeSupport` until support reconciles. Better: on keep-refund, write a settled `change-refund:<id>` allocation (and shrink “moved” the same way apply would) without moving visits, or reduce quote `oldTerms` by LC-funded outside refunds / `changeGrossRefundedCents` before computing the difference. Mirror single-day `priorGross` as defense in depth either way.
@@ -49,9 +49,16 @@ Builder note; `assertDatedStillValid` at `dated-booking-changes.ts:273-274` refu
 `dated-booking-changes.ts:333-336`; same idea in `moveLedger` for residual cents (`:371-378`).
 
 - Equal-rate add-a-day nets out so each day still gets one day’s kitchen share (weights cancel). Uneven adds (equipment on one day, hours on another) still conserve **totals**, but early days can receive a slice of the price-up charge before later days run.
-- **Scenario:** old three × **18000**; add a **2500** mixer on Wednesday only. `allocateCents(2500, [18000,18000,2500,18000,…])` puts hundreds of cents of the change charge onto Monday; Monday’s installment can include part of Wednesday’s add-on. Builder test’s mixed positive split (**2066/2066/287/516/2065**) shows the same absolute-weight pattern.
+- **Scenario:** old three × **18000**; add a **2500** mixer on Wednesday only. `allocateCents(2500, [18000,18000+2500,18000])` puts hundreds of cents of the change charge onto Monday; Monday’s installment can include part of Wednesday’s add-on. Builder test’s mixed positive split (**2066/2066/287/516/2065**) shows the same absolute-weight pattern.
 - Spec row 12 wants per-day payout of that day’s share. Totals are right; attribution timing is soft.
 - **Fix (if owner wants strict per-day deltas):** put the entire positive difference on new/increased components only (delta weights), not on unchanged days’ absolute subtotals.
+
+### S4 (Should fix): after `close_keep_refund`, CP6 day drops still price full day shares against the unreduced ledger
+
+`dated-booking-cancellation.ts:196-197` (engine `captured`/`fee` = Σ current-day paid/fee only); `finish` at `:186` caps by `facts.captured - facts.refunded`; keep-refund leaves allocations undebited (`kitchen-booking-changes.ts:1025-1031`).
+
+- **Scenario:** after M1’s keep-refund, Stripe remaining = **65880 − 31969 = 33911**. Chef drops Thursday before the deadline. CP6 quotes **21313** (= **21960 − 647**) and kitchen-debits that day’s share. Chef already holds **31969** (LC-funded) for a schedule cut that never applied, then gets **21313** more from the kitchen while Mon/Wed/Fri remain booked. Full three-day drop wants ~**63939** and refuses (`cannot fund`); partial drops that fit the remaining balance succeed. Fail closed on over-refund at Stripe; still stacks chef cash and kitchen debit on top of an LC-funded change refund.
+- **Fix:** same as M1 fail-closed (block money actions until the outside change refund is reconciled onto the day ledger), or credit unused LC-funded outside change refunds into CP6 `unusedGoodwill`-style accounting so day drops count them first.
 
 ### N1 (Note): day drops after a positive change are support-only — fails safe
 
@@ -61,25 +68,25 @@ Builder note; `assertDatedStillValid` at `dated-booking-changes.ts:273-274` refu
 
 ### N2 (Note): self check-in is not carried — fails safe for money
 
-`applyDatedChange` → `ensureChallengesForBooking` (`visit-code-challenge.ts`) always inserts `mode: 'staffed'`. Old visit codes revoked. Not a money path; kitchen must re-enable self check-in.
+`applyDatedChange` → `ensureChallengesForBooking` (`visit-code-challenge.ts:180`) always inserts `mode: 'staffed'`. Old visit codes revoked. Not a money path; kitchen must re-enable self check-in.
 
 ### N3 (Note): `change-refund:<id>` is hung on the first **old** (superseded) visit
 
-`dated-booking-changes.ts:361-366`. CP6 `verifiedSource` treats it as `earlier()` (`dated-booking-cancellation.ts:135-136`). Entitlement 0 via `managerDebitedCents`. Odd lineage, not a double-pay.
+`dated-booking-changes.ts:361-366`. CP6 `verifiedSource` treats it as `earlier()` (`dated-booking-cancellation.ts:135-136`). Entitlement 0 via `managerDebitedCents`. Odd lineage, not a double-pay. Payout `context()` throws on `scheduleState === 'superseded'` (`kitchen-day-payouts.ts:67`), so the no-entitlement installment cannot transfer.
 
 ### N4 (Note): whole-booking cancel refuses while a change money op is still `pending` (including `recovery_required`)
 
-`kitchen-booking-changes.ts:1382-1383` (`withdrawOpenKitchenChangesInTx`). Fail closed until finish / keep-refund / compensate. Correct for money; recovery is then the only door — and keep-refund opens M1.
+`kitchen-booking-changes.ts:1382-1383` (`withdrawOpenKitchenChangesInTx`). Fail closed until finish / keep-refund / compensate. Correct for money; recovery is then the only door — and keep-refund opens M1/S4.
 
 ## Verified OK
 
 1. **Conservation (happy path):** after equal / negative / positive apply, live (`!supersededBy`) paid cents and fee shares match each source; change charge **7000/1050/490/278**; both sources sum to new total **74420** (`dated-booking-cp7.test.ts`). `allocateDatedCapture` throws if it would not conserve. Settled add-on rows stay put and are never refunded again.
-2. **Double money (core engine):** capture / refund use durable operation keys + Stripe idempotency; `applyAfterMoney` savepoint; finish does not re-capture/re-refund (tested); compensate uses `installmentReversals: []` on dated change charges; webhook/worker re-entry no-ops when `op.state === 'done'` or state is `applied` / operation key mismatches. `recovery_required` keeps `operation.state: 'pending'` so the worker can retry apply without a second Stripe refund (discovers existing refund). Sent / `evidence.state === 'pending'` installments → support-only at quote and approve (`ledger` `:104`). Money guard freezes non-matching ops while change capture/refund/compensate is `pending` (includes `recovery_required`).
+2. **Double money (core engine):** capture / refund use durable operation keys + Stripe idempotency; `applyAfterMoney` savepoint; finish does not re-capture/re-refund (tested); compensate uses `installmentReversals: []` on dated change charges; webhook/worker re-entry no-ops when `op.state === 'done'` or state is `applied` / operation key mismatches. `recovery_required` keeps `operation.state: 'pending'` so the worker can retry apply without a second Stripe refund (discovers existing refund). Sent / `evidence.state === 'pending'` installments → support-only at quote and approve (`ledger` `:104`). Money guard freezes non-matching ops while change capture/refund/compensate is `pending` (includes `recovery_required`). Approve vs expiry: past `decisionBy` expires first; hold gone → refuse approve.
 3. **Refund amount (single applied negative change):** **31969** = **32940 − round(1941 × 32940 / 65880)**; kitchen **30079**, platform **1890**; matches single-day `rescheduleMoney` / per-source plan arithmetic. `installmentReversals: []`; no funding check on per-day sources. Newest source first when multiple.
-4. **Positive change:** holds/captures only **8540** once; `recordCharge` amount must equal `payCents`; orphaned change charge during capture-then-apply recovery waits for `state === 'applied'` before CP5 allocates (`kitchen-day-payout-sources.ts:37-39`).
+4. **Positive change:** holds/captures only **8540** once; `recordCharge` amount must equal `payCents`; orphaned change charge during capture-then-apply recovery waits for `state === 'applied'` before CP5 allocates (`kitchen-day-payout-sources.ts:37-39`); payout of that source also requires `change.state === 'applied'` (`kitchen-day-payouts.ts:139-141`).
 5. **Payout:** old installments `noEntitlement` + `supersededBy`; `context()` throws on `scheduleState === 'superseded'`; new revision rows get fresh keys via `ensureDayPayoutRows`. Moved-away days cannot be paid. Change-charge installments use new visit ids only after apply writes `dayComponents`.
 6. **Refund deadline:** eligibility uses `cancellation_policy_snapshot.sessions` min start (dropped first day keeps its place until a change replaces sessions); apply replaces **only** `sessions` (0098); new deadline follows new first day (tested **2099-11-02T09:00** after move to Tue). CP6 after negative change quotes Thursday drop **21313** against the moved deadline.
-7. **Authorization:** request/preview chef-only and `chefId` match; approve/decline manager-only and `change.managerId === row.managerId`; withdraw chef-only; recovery admin-only. `quoteHash` = sha256(`datedChangeFingerprint(…)`); mismatch → `priceChanged`. Destination re-validated at approve; old terms re-read from ledger.
+7. **Authorization:** request/preview chef-only and `chefId` match; approve/decline manager-only and `change.managerId === row.managerId`; withdraw chef-only; recovery admin-only. `quoteHash` = sha256(`datedChangeFingerprint(…)`); mismatch → `priceChanged`. Destination re-validated at approve; old terms re-read from ledger. Fingerprint binds destination days, old/new terms, priced day list, pay/refund/feeKept/kitchenDebit/platformReturn.
 8. **Builder limits:** day-drop-after-positive and self check-in both refuse / re-staff rather than mis-allocate money (N1, N2). Decline / expiry / withdraw leave original intact and release the hold group (tested).
 
 ## Lead disposition
