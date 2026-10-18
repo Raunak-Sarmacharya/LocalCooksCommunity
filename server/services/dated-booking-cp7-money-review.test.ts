@@ -3,6 +3,8 @@
  * M1/S4: after a Local Cooks-funded change refund (keep-refund shape), priceDatedChange still quotes a full
  * price-down refund against the untouched day ledger — the chef can be refunded twice for one schedule cut —
  * and day entitlements stay full; CP6 still quotes a full Thursday drop (21313) against the unreduced ledger.
+ * M2: those full day entitlements (60159) exceed the charge residual after the keep-refund (33911), so
+ * source_transaction day transfers cannot fund every day the ledger still claims.
  * S1: after a prior change keeps fee share 971 of 1941, residual fee 970; a full residual re-quote of the same
  * gross recomputes kept 971 and would trip `kept > moved.fee` in priceDatedChange.
  */
@@ -137,7 +139,7 @@ const days = (...list: any[]) => ({ version: 'days-v1' as const, days: list });
 beforeEach(async () => { vi.setSystemTime(NOW); await seedKeepRefundShape(); });
 
 describe('CP7 money review proofs', () => {
-  it('M1/S4: after keep-refund shape, the same price-down still quotes refundCents 31969 and day entitlements stay full', async () => {
+  it('M1/M2/S4: after keep-refund shape, same price-down still quotes 31969; entitlements exceed charge residual; CP6 still quotes a full day drop', async () => {
     const [source] = await h.db.select().from(s.paymentTransactions);
     expect(refundsAllocated(source)).toBe(true);
     expect(source.refundAmount).toBe('31969');
@@ -147,14 +149,21 @@ describe('CP7 money review proofs', () => {
     expect(quote.money).toMatchObject({ oldTotalCents: 65880, newTotalCents: 32940, refundCents: 31969, feeKeptCents: 971 });
     // Approving would send another 31969 on the same charge (65880 − 31969 − 31969 = 1942 left for a 32940 booking).
     expect(65880 - 31969 - quote.money.refundCents).toBe(1942);
-    // S4: kitchen day entitlements are untouched (30079 LC-funded refund never hit managerDebitedCents on a day).
+    // M2/S4: kitchen day entitlements are untouched (30079 LC-funded refund never hit managerDebitedCents on a day).
     const rows = await h.db.select().from(s.kitchenBookingDayAllocations);
-    expect(dayEntitlement(rows)).toBe(62100 - 1941);
-    // S4: CP6 still prices a full Thursday (visit 3 / FRI in seed = visitId 3) drop; use WED (visit 2) as a mid-booking day.
+    const entitlement = dayEntitlement(rows);
+    const chargeResidual = 65880 - 31969;
+    expect(entitlement).toBe(62100 - 1941); // 60159
+    // M2: source_transaction transfers cannot pay every day from the residual left after keep-refund.
+    expect(entitlement!).toBeGreaterThan(chargeResidual);
+    expect(chargeResidual).toBe(33911);
+    // One mid-booking day (~20053) still fits the residual; the second day would push cumulative transfers over.
+    expect(20053).toBeLessThanOrEqual(chargeResidual);
+    expect(20053 * 2).toBeGreaterThan(chargeResidual);
+    // S4: CP6 still prices a full Wednesday drop; kitchen would be debited again on top of the LC-funded change refund.
     const drop: any = await readDatedCancellationQuote(1, chef, { visitIds: [2] }, NOW);
     expect(drop).toMatchObject({ chefRefundCents: 21313, beforeDeadline: true });
-    // Stripe headroom after the LC-funded 31969 would still fund this 21313 (33911 left); kitchen would be debited again.
-    expect(65880 - 31969).toBeGreaterThanOrEqual(drop.chefRefundCents);
+    expect(chargeResidual).toBeGreaterThanOrEqual(drop.chefRefundCents);
   });
 
   it('S1: draining a source residual re-rounds fee kept above the fee left on active rows', () => {
