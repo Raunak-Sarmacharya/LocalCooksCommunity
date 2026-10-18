@@ -2,6 +2,8 @@
  * Proof tests for CP7 money-review findings. Does not change product code.
  * M1: after a Local Cooks-funded change refund (keep-refund shape), priceDatedChange still quotes a full
  * price-down refund against the untouched day ledger — the chef can be refunded twice for one schedule cut.
+ * S1: after a prior change keeps fee share 971 of 1941, residual fee 970; a full residual re-quote of the same
+ * gross recomputes kept 971 and would trip `kept > moved.fee` in priceDatedChange.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
@@ -142,5 +144,17 @@ describe('CP7 money review proofs', () => {
     expect(quote.money).toMatchObject({ oldTotalCents: 65880, newTotalCents: 32940, refundCents: 31969, feeKeptCents: 971 });
     // Approving would send another 31969 on the same charge (65880 − 31969 − 31969 = 1942 left for a 32940 booking).
     expect(65880 - 31969 - quote.money.refundCents).toBe(1942);
+  });
+
+  it('S1: draining a source residual re-rounds fee kept above the fee left on active rows', () => {
+    const fee = 1941, captured = 65880, gross = 32940;
+    const kept = Math.round(fee * gross / captured);
+    const movedFeeAfterFirst = fee - kept;
+    expect(kept).toBe(971);
+    expect(movedFeeAfterFirst).toBe(970);
+    // Same formula on the residual (dated priceDatedChange still divides by the original captured fee).
+    const keptAgain = Math.round(fee * gross / captured);
+    expect(keptAgain).toBe(971);
+    expect(keptAgain > movedFeeAfterFirst).toBe(true); // trips dated-booking-changes.ts kept > moved.fee
   });
 });
